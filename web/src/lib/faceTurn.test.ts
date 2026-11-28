@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveFaceTurn, Vec3 } from './faceTurn';
+import { inverseMove, resolveFaceDrag, resolveFaceTurn, Vec3 } from './faceTurn';
 import { applyMove, createSolvedState, CubeState } from './cubeState';
 
 // An oblique view from the front-right-top, so no face is seen edge-on and
@@ -73,5 +73,19 @@ describe('resolveFaceTurn', () => {
 
   it('ignores a zero-length drag', () => {
     expect(resolveFaceTurn({ normal: [0, 0, 1], pos: [1, 1, 1] }, 0, 0, project)).toBeNull();
+  });
+
+  it('gives the screen direction and scale a dragged layer follows', () => {
+    // On F at the top-right cubie, a screen-right drag picks cube +x, which projects to (1, 0.2).
+    const drag = resolveFaceDrag({ normal: [0, 0, 1], pos: [1, 1, 1] }, 30, 5, project);
+    expect(drag?.move).toBe("U'");
+    expect(drag?.pxPerCubie).toBeCloseTo(Math.hypot(1, 0.2));
+    expect(drag?.along[0]).toBeCloseTo(1 / Math.hypot(1, 0.2));
+    expect(drag?.along[1]).toBeCloseTo(0.2 / Math.hypot(1, 0.2));
+  });
+
+  it('inverts quarter turns', () => {
+    expect(inverseMove('R')).toBe("R'");
+    expect(inverseMove("U'")).toBe('U');
   });
 });

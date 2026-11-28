@@ -1,7 +1,7 @@
 'use client';
 
 import { CubeState, computeCubeStates } from '@/lib/cubeState';
-import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { Fragment, useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import clsx from 'clsx';
 import SegmentedControl from './SegmentedControl';
 import RubiksCube3D from './RubiksCube3D';
@@ -9,6 +9,8 @@ import RubiksCube3D from './RubiksCube3D';
 interface Props {
   initialState: CubeState;
   moves: string[];
+  /** Named chapters covering `moves` in order, e.g. the beginner method's stages. */
+  stages?: { name: string; moves: string[] }[];
 }
 
 const SPEEDS = [
@@ -19,7 +21,7 @@ const SPEEDS = [
 
 const ICON = { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, 'aria-hidden': true } as const;
 
-export default function SolutionPlayer({ initialState, moves }: Props) {
+export default function SolutionPlayer({ initialState, moves, stages }: Props) {
   const [step, setStep] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [animatingMove, setAnimatingMove] = useState<string | null>(null);
@@ -65,20 +67,70 @@ export default function SolutionPlayer({ initialState, moves }: Props) {
     return () => clearTimeout(t);
   }, [playing, animatingMove, step, moves]);
 
+  const jumpTo = useCallback((target: number) => {
+    setAnimatingMove(null);
+    setPlaying(false);
+    setStep(Math.max(0, Math.min(moves.length, target)));
+  }, [moves.length]);
+
+  // Arrow keys step, Space plays/pauses, Home/End jump. Typing in a field and
+  // Space on a focused button keep their native behaviour.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (e.key === ' ' && target?.closest('button')) return;
+
+      switch (e.key) {
+        case 'ArrowLeft': jumpTo(step - 1); break;
+        case 'ArrowRight':
+          if (step < moves.length && !animatingMove && !playing) setAnimatingMove(moves[step]);
+          break;
+        case ' ': if (step < moves.length) setPlaying((p) => !p); break;
+        case 'Home': jumpTo(0); break;
+        case 'End': jumpTo(moves.length); break;
+        default: return;
+      }
+      e.preventDefault();
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [step, moves, animatingMove, playing, jumpTo]);
+
   function handleMoveComplete() {
     setAnimatingMove(null);
     setStep((s) => s + 1);
   }
 
-  function jumpTo(target: number) {
-    setAnimatingMove(null);
-    setPlaying(false);
-    setStep(Math.max(0, Math.min(moves.length, target)));
-  }
 
   const currentState = cubeStates[step];
   const isSolved = step === moves.length && moves.length > 0;
   const pad = (n: number) => String(n).padStart(2, '0');
+
+  // First move index of each stage, for chapter headings in the move list.
+  const chapterStarts = useMemo(() => {
+    let at = 0;
+    return (stages ?? []).map((stage) => {
+      const start = at;
+      at += stage.moves.length;
+      return start;
+    });
+  }, [stages]);
+  // Keep the current move in view inside the move list. Scrolls only the list:
+  // scrollIntoView would also scroll the page on every move of playback.
+  const movesRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const list = movesRef.current;
+    const current = list?.querySelector<HTMLElement>('[aria-current="step"]');
+    if (!list || !current) return;
+    if (current.offsetTop < list.scrollTop || current.offsetTop + current.offsetHeight > list.scrollTop + list.clientHeight) {
+      list.scrollTop = current.offsetTop - list.clientHeight / 2;
+    }
+  }, [step]);
+
+  // The stage the next move belongs to (the last one once solved).
+  const stageIndex = chapterStarts.filter((start) => start <= Math.min(step, moves.length - 1)).length - 1;
 
   return (
     <div className="flex flex-col gap-4 sm:gap-5" ref={containerRef}>
@@ -96,8 +148,16 @@ export default function SolutionPlayer({ initialState, moves }: Props) {
 
       {/* Progress: the six sticker colours fill in as the solution plays. */}
       <div className="flex flex-col gap-2 mono text-sm">
+        {stages && stageIndex >= 0 && (
+          <p>
+            stage {stageIndex + 1} of {stages.length}: <span className="text-fg font-bold">{stages[stageIndex].name}</span>
+          </p>
+        )}
         <div className="flex items-center justify-between">
-          <span>step {pad(step)} / {pad(moves.length)}</span>
+          <span aria-live="polite">
+            step {pad(step)} / {pad(moves.length)}
+            {step > 0 && <span className="sr-only">, last move {moves[step - 1]}</span>}
+          </span>
           <span style={{ color: 'var(--muted)' }} role="status">{isSolved ? 'solved' : playing ? 'playing' : 'paused'}</span>
         </div>
         {/* Track is the pressed-key grey, so the white first segment still shows. */}
@@ -147,16 +207,23 @@ export default function SolutionPlayer({ initialState, moves }: Props) {
       </div>
 
       {/* The notation. Done moves dim, the next one is pressed. */}
-      <div className="flex flex-wrap gap-1.5 justify-center max-h-[160px] lg:max-h-32 overflow-y-auto p-1">
+      <div ref={movesRef} className="relative flex flex-wrap gap-1.5 justify-center max-h-[160px] lg:max-h-32 overflow-y-auto p-1">
         {moves.map((m, i) => (
+          <Fragment key={i}>
+          {stages && chapterStarts.indexOf(i) >= 0 && (
+            <div className="basis-full text-left mono text-xs pt-1" style={{ color: 'var(--muted)' }}>
+              {stages[chapterStarts.indexOf(i)].name}
+            </div>
+          )}
           <button
-            key={i}
             onClick={() => jumpTo(i + 1)}
             title={`Jump to step ${i + 1}`}
+            aria-current={i === step ? 'step' : undefined}
             className={clsx('key px-2 py-1 text-sm min-w-[3ch]', i < step && 'opacity-45', i === step && 'key-down')}
           >
             {m}
           </button>
+          </Fragment>
         ))}
       </div>
     </div>

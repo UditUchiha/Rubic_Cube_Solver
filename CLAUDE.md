@@ -16,6 +16,11 @@ cmake --build build
 # Run solver (shuffles 12 moves by default, then solves)
 .\build\rubiks_cube_solver.exe            # depth 12, 60s budget
 .\build\rubiks_cube_solver.exe 13 120     # depth 13, 120s budget (0 = no limit)
+.\build\rubiks_cube_solver.exe benchmark  # 12 fixed-seed scrambles, depths 10-13: length, nodes, time
+.\build\rubiks_cube_solver.exe fast 25   # two-phase instead of IDA*: any depth, ~22 moves, ms
+
+# Two-phase self-check (200 fixed-seed 20-25 move scrambles, asserts on failure)
+.\build\test_two_phase.exe
 
 # Generate pattern databases (run once, takes hours, needs ~8GB RAM)
 .\build\generate_dbs.exe          # all 3 databases
@@ -27,7 +32,7 @@ cmake --build build
 cd web && npm run dev
 ```
 
-The project uses CMake (minimum 3.20) with C++14. Three executable targets: `rubiks_cube_solver`, `solver_api`, and `generate_dbs`.
+The project uses CMake (minimum 3.20) with C++14. Four executable targets: `rubiks_cube_solver`, `solver_api`, `generate_dbs`, and `test_two_phase`.
 
 `CMAKE_BUILD_TYPE` defaults to `Release`. Do not build the solver unoptimised — IDA* is a brute-force tree search and `-O0` is roughly 5-10x slower, which is the difference between a 13-move scramble solving in seconds and timing out.
 
@@ -48,8 +53,11 @@ All solvers are header-only templates parameterized on `<T, H>` (cube representa
 - **DFSSolver** — depth-limited DFS
 - **BFSSolver** — breadth-first search
 - **IDDFSSolver** — iterative deepening
-- **IDAstarSolver** — Korf's IDA* using 3 pattern databases (corner + 2 edge groups). Two constructors: one taking 3 database file paths (loads its own), one taking database references (shares already-loaded ones — use this when solving repeatedly). Heuristic: `max(cornerDB, edge1DB, edge2DB)`.
-  `solve(timeLimitSeconds)` throws `SolverTimeout` when the budget runs out; `0` means no limit. Always pass a budget in a server context — solve cost grows ~5-8x per extra move (12 moves <1s, 13 ~10-20s, 15 ~10min), so an unbudgeted deep scramble looks indistinguishable from a hang.
+- **IDAstarSolver** — Korf's IDA* using 3 pattern databases (corner + 2 edge groups). Two constructors: one taking 3 database file paths (loads its own), one taking database references (shares already-loaded ones — use this when solving repeatedly). Heuristic: `max(cornerDB, edge1DB, edge2DB)`, stopping at the first database that already cuts the node.
+  `solve(timeLimitSeconds)` throws `SolverTimeout` when the budget runs out; `0` means no limit. Always pass a budget in a server context — solve cost grows ~5-8x per extra move (on a 12-thread desktop: 13 moves <1s, 14 ~3s, 15 ~10-35s), so an unbudgeted deep scramble looks indistinguishable from a hang.
+  Each iteration runs on `SOLVER_THREADS` threads (default: all cores; `1` = the plain sequential search). Threads split the tree at depth 2 by ticket and all search the same bound, so solutions stay optimal. More threads do nothing on a fractional-CPU host such as Render free.
+  Run `benchmark` before and after any solver change: its scrambles are fixed, so a changed solution length means lost optimality, and with `SOLVER_THREADS=1` node counts should not change either unless pruning did.
+- **TwoPhaseSolver<T>** — Kociemba's two-phase algorithm: IDA* to G1 = <U,D,R2,L2,F2,B2>, then IDA* within G1. Not optimal (avg ~21.7 moves, max 22) but depth-insensitive: ~35ms average, <0.35s worst over 200 random 20-25 move scrambles, natively. `solve(timeLimitSeconds, target = 22)` stops at the first solution <= target, or returns the best found when the budget ends. Needs no pattern databases: ~8 MB of move/pruning tables built in 0.5-2s on first use (`twophase::tables()`, shared process-wide). The move cubies are read off this project's own `move()` on a solved cube rather than hand-written, so the search and the model cannot disagree; every solution is replayed on `T` before it is returned.
 
 ### Cube Validation (Model/CubeValidation.h)
 
@@ -86,32 +94,46 @@ Moves enum: L/L'/L2, R/R'/R2, U/U'/U2, D/D'/D2, F/F'/F2, B/B'/B2 (indices 0-17)
 
 Next.js 14 frontend (`web/`) with Three.js 3D cube visualization + Express backend (`server/`) calling the C++ solver via `child_process`.
 
-### Two solvers, and when each is used
+### Solvers, and when each is used
 
-The UI defaults to **Fast** and only touches the backend in **Optimal**:
+The 3x3 page offers four (`SOLVERS` in `web/src/components/SolvePage.tsx` holds the on-page descriptions). It defaults to **Instant** and only touches the backend in **Fast** and **Optimal**:
 
-| | Fast (default) | Optimal |
-|---|---|---|
-| Algorithm | Kociemba two-phase (`cubejs`) | Korf IDA* (C++) |
-| Runs on | the user's browser, in a Web Worker | the Express/Render backend |
-| Solution | ~21-22 moves | provably fewest |
-| Time | 50-150ms at any depth | 5-8x more per extra move |
+| | Instant (default, `fast`) | Fast (`fast-cpp`) | Optimal | Beginner |
+|---|---|---|---|---|
+| Algorithm | Kociemba two-phase (`cubejs`) | Kociemba two-phase, own C++ (`TwoPhaseSolver.h`) | Korf IDA* (C++) | layer by layer, 7 stages (`beginnerSolver.ts`) |
+| Runs on | browser, Web Worker | backend, `mode: "fast"` | backend, `mode: "optimal"` | browser |
+| Solution | ~21-22 moves | ~22 moves | provably fewest | ~150 moves |
+| Time | 50-150ms at any depth | ~35ms + network | 5-8x more per extra move | instant |
+
+The 2x2 page (`/solve/2x2`) has one solver: the optimal in-browser one from `lib/puzzles.ts`.
 
 This split exists because IDA* cost is exponential in depth and no amount of hosting fixes that. On the deployed free tier (~0.1 CPU) a 12-move scramble took **21 seconds** and 13+ moves exceeded the 50s limit; the same cube solves in about 90ms in the browser.
 
 `web/src/lib/twoPhase.worker.ts` + `twoPhaseSolver.ts` implement Fast mode:
 - `initSolver()` builds pruning tables in ~1.5-3s and **blocks its thread**, so it only ever runs inside the worker, started on page mount so it overlaps with the user entering their cube. An earlier attempt (branch `feature/kociemba-threejs`) put this in a Vercel serverless route, which paid the full table build on every cold start — the algorithm there was correct, the placement was not.
 - `stateToFacelets()` maps this project's U L F R B D colour-index layout to cubejs's U R F D L B facelet-letter string, going via centre colours so the non-standard colour scheme (F=red, L=green) doesn't matter.
-- Every solution is replayed through `applyMove` before being returned; a move list that doesn't solve the cube raises instead of reaching the user.
+- Every solution is replayed through `applyMove` before being returned (in `browserSolver.ts`, for every in-browser solver); a move list that doesn't solve the cube raises instead of reaching the user.
 - An already-solved cube short-circuits to `[]` — two-phase otherwise returns a pointless 14-move identity sequence.
 
-- `solver_api.cpp` — long-lived process: `solver_api [corner-db] [edge1-db] [edge2-db]`. Loads the databases once, then reads one 54-char state per line on stdin and writes `SOLUTION: <moves>` or `ERROR: <reason>` per line on stdout. Startup progress and `READY` go to stderr. `SOLVER_TIME_LIMIT` (seconds, default 50) bounds each solve; exceeding it returns an `ERROR:` line and keeps the process alive rather than dying and forcing a ~30s database reload.
-- `server/index.js` — Express server owning one long-lived solver process. Requests queue (bounded by `SOLVER_MAX_QUEUE`) rather than being rejected, since the solver handles one cube at a time. Restarts use exponential backoff and stop on a `FATAL:` line from the solver.
+- `solver_api.cpp` — long-lived process: `solver_api [corner-db] [edge1-db] [edge2-db]`. Loads the databases once, builds the two-phase tables, then reads one 54-char state per line on stdin, optionally prefixed `FAST ` (two-phase) or `OPTIMAL ` (IDA*, also the default for a bare state), and writes `SOLUTION: <moves>` or `ERROR: <reason>` per line on stdout. Startup progress and `READY` go to stderr. `SOLVER_TIME_LIMIT` (seconds, default 50) bounds each solve; exceeding it returns an `ERROR:` line and keeps the process alive rather than dying and forcing a ~30s database reload.
+- `server/index.js` — Express server owning one long-lived solver process. `POST /api/solve` takes `{ cubeState, mode }`, `mode` being `"optimal"` (default) or `"fast"`. Requests queue (bounded by `SOLVER_MAX_QUEUE`) rather than being rejected, since the solver handles one cube at a time. Restarts use exponential backoff and stop on a `FATAL:` line from the solver.
 - `web/src/components/RubiksCube3D.tsx` — Three.js interactive 3D cube (react-three-fiber)
 - `web/src/components/SolutionPlayer.tsx` — Animated solution playback with controls
 - `web/src/lib/cubeState.ts` — CubeState type, validation, move application
 
-Deployment: Frontend on Vercel, Backend on Render. The backend is now optional — Fast mode works with it down, and `/health` is only pinged when the user selects Optimal, so a free-tier backend isn't woken on every page load. Backend env vars: `SOLVER_PATH`, `CORNER_DB_PATH`, `EDGE1_DB_PATH`, `EDGE2_DB_PATH`, `SOLVER_TIME_LIMIT`, `SOLVER_MAX_QUEUE`, `SOLVER_TIMEOUT`.
+Deployment: Frontend on Vercel, Backend on Render. The backend is now optional — Fast mode works with it down, and `/health` is only pinged when the user selects Optimal, so a free-tier backend isn't woken on every page load. Backend env vars: `SOLVER_PATH`, `CORNER_DB_PATH`, `EDGE1_DB_PATH`, `EDGE2_DB_PATH`, `SOLVER_TIME_LIMIT`, `SOLVER_MAX_QUEUE`, `SOLVER_TIMEOUT`, `SOLVER_THREADS`.
+
+### Puzzles
+
+`/solve/[puzzle]` serves every puzzle from one page (`components/SolvePage.tsx`); `/solve` redirects to `/solve/3x3`. `web/src/lib/puzzles.ts` is the registry: each entry supplies its state model (solved state, `validate`, `applyMove`, scramble), an in-browser `BrowserSolver`, and flags for the C++ Optimal mode and camera input (3x3 only). Cube-family puzzles share `RubiksCube3D` and `ManualColorPicker` via their `layers` prop; state is `6 x layers^2` cells in the same U L F R B D layout. `browserSolver.ts` holds the worker plumbing, so a new solver is a worker file plus one `new BrowserSolver(...)`.
+
+**2x2** (`pocketCube.ts`, `pocket.worker.ts`) is solved optimally by a full BFS distance table — 3,674,160 states, one byte each, built in ~1.5s in its worker — and walked downhill. Its moves are derived from the 3x3 engine (a 2x2 turn is a 3x3 turn on the corner stickers). With no centres, the cube is recoloured so the piece in DBL counts as home, which fixes the target orientation without rotating the cube, so U/R/F solutions apply to the cube as held. Self-check, run from `web/`:
+
+```bash
+npx tsc src/lib/pocketCube.check.ts --outDir .check --module commonjs --target es2020 --skipLibCheck && node .check/pocketCube.check.js
+```
+
+It compares the table against the published depth distribution and replays 500 solves; run it after touching the 2x2 code or the 3x3 move engine.
 
 ### Scan input
 

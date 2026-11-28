@@ -1,10 +1,16 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Space_Grotesk, Space_Mono } from 'next/font/google';
+import ServiceWorkerRegistration from '@/components/ServiceWorkerRegistration';
 import './globals.css';
 
 export const metadata: Metadata = {
   title: "Kubrick — Rubik's Cube Solver",
   description: "Solve any Rubik's Cube in milliseconds, right in your browser.",
+  icons: { apple: '/icon-192.png' },
+};
+
+export const viewport: Viewport = {
+  themeColor: '#05070f',
 };
 
 // Mono for readouts, keys and headings; its sans sibling for running copy.
@@ -24,6 +30,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body className="antialiased min-h-screen">
         {children}
+        <ServiceWorkerRegistration />
       </body>
     </html>
   );

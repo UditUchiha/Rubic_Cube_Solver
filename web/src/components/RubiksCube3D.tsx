@@ -1,10 +1,10 @@
 'use client';
 
-import React, { useRef, useEffect, useState, useMemo } from 'react';
+import React, { useRef, useEffect, useState, useMemo, useCallback } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { CubeState, COLOR_HEX, createSolvedState } from '@/lib/cubeState';
-import { resolveFaceTurn, Vec3 } from '@/lib/faceTurn';
+import { inverseMove, resolveFaceDrag, FaceDrag, Vec3 } from '@/lib/faceTurn';
 
 interface Props {
   state?: CubeState;
@@ -28,8 +28,15 @@ interface Props {
 
 // Pointer travel in px under which a press counts as a click, not a drag to orbit.
 const CLICK_SLOP = 5;
-// Pointer travel in px before a drag on a sticker counts as a face turn.
-const FACE_TURN_MIN_PX = 18;
+// Pointer travel in px before a drag on a sticker picks the layer it turns.
+const TURN_LOCK_PX = 8;
+// Drag length, in cubies, that turns a layer a full quarter.
+const CUBIES_PER_QUARTER = 1.5;
+// Past this fraction of a quarter, letting go finishes the turn; short of it the layer springs back.
+const TURN_COMMIT = 0.3;
+// How long a finished drag waits for the caller to play its move before springing back.
+const COMMIT_WAIT_MS = 250;
+const RETURN_MS = 180;
 const ORBIT_RAD_PER_PX = 0.008;
 const ORBIT_TILT_MAX = 1.2;
 
@@ -43,6 +50,22 @@ interface Grab {
   normal: Vec3;
   pos: Vec3;
   point: THREE.Vector3; // world-space hit point
+}
+
+/**
+ * A layer under the pointer. Pointer handlers write it and the render loop
+ * reads it every frame, so dragging re-renders nothing.
+ */
+interface LiveTurn {
+  /** The quarter turn a forward drag makes; its layer is the one shown turning. */
+  move: string;
+  /** Signed fraction of `move` shown now, -1 to 1. */
+  progress: number;
+  /** drag: following the pointer. commit: released, waiting for the caller to play `committed`. return: springing back. */
+  phase: 'drag' | 'commit' | 'return';
+  committed: string | null;
+  since: number;
+  returnFrom: number;
 }
 
 // Internal colour index -> hex. Index order is U, L, F, R, B, D.
@@ -255,8 +278,11 @@ for (let x = -1; x <= 1; x++)
     for (let z = -1; z <= 1; z++)
       if (x !== 0 || y !== 0 || z !== 0) CUBIE_POSITIONS.push({ x, y, z });
 
+const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
+
 function CubeContent({
   state, move, animDuration, onMoveComplete, autoRotate, autoRotateSpeed, onStickerClick, onStickerDown, spinRef,
+  liveRef, liveMove, onLiveEnd,
 }: {
   state: CubeState;
   move: string | null;
@@ -268,19 +294,33 @@ function CubeContent({
   onStickerDown?: (grab: Grab) => void;
   /** The whole-cube group; the wrapper orbits it and projects through it. */
   spinRef: React.RefObject<THREE.Group>;
+  liveRef: React.MutableRefObject<LiveTurn | null>;
+  /** The live turn's move, as state: it decides which cubies sit in the turning layer. */
+  liveMove: string | null;
+  onLiveEnd: () => void;
 }) {
   const layerRef = useRef<THREE.Group>(null);
   const [animStart, setAnimStart] = useState<number | null>(null);
+  // How much of `move` a released drag had already turned, so the animation picks up from there.
+  const startFromRef = useRef(0);
   const res = useCubeResources();
 
   useEffect(() => {
     if (move && MOVE_DEFS[move]) {
+      const live = liveRef.current;
+      if (live?.phase === 'commit' && live.committed === move) {
+        startFromRef.current = Math.abs(live.progress);
+        liveRef.current = null;
+        onLiveEnd();
+      } else {
+        startFromRef.current = 0;
+      }
       setAnimStart(performance.now());
     } else {
       setAnimStart(null);
-      if (layerRef.current) layerRef.current.rotation.set(0, 0, 0);
+      if (layerRef.current && !liveRef.current) layerRef.current.rotation.set(0, 0, 0);
     }
-  }, [move]);
+  }, [move, liveRef, onLiveEnd]);
 
   useFrame((_, delta) => {
     // Idle spin, driven here rather than by OrbitControls.autoRotate so it is
@@ -290,22 +330,48 @@ function CubeContent({
       spinRef.current.rotation.y += THREE.MathUtils.degToRad(autoRotateSpeed) * delta;
     }
 
-    if (animStart !== null && move && layerRef.current) {
+    const layer = layerRef.current;
+    if (!layer) return;
+    const turnLayer = (axis: 'x' | 'y' | 'z', angle: number) => {
+      layer.rotation.set(0, 0, 0);
+      layer.rotation[axis] = angle;
+    };
+
+    if (animStart !== null && move) {
       const def = MOVE_DEFS[move];
-      const progress = Math.min((performance.now() - animStart) / animDuration, 1);
-      const eased = 1 - Math.pow(1 - progress, 3); // cubic ease-out
-
-      layerRef.current.rotation.set(0, 0, 0);
-      layerRef.current.rotation[def.axis] = def.angle * eased;
-
-      if (progress >= 1) {
+      const from = startFromRef.current;
+      const t = Math.min((performance.now() - animStart) / Math.max(animDuration * (1 - from), 60), 1);
+      turnLayer(def.axis, def.angle * (from + (1 - from) * easeOut(t)));
+      if (t >= 1) {
         setAnimStart(null);
         onMoveComplete();
       }
+      return;
     }
+
+    const live = liveRef.current;
+    if (!live) return;
+    const now = performance.now();
+    if (live.phase === 'commit' && now - live.since > COMMIT_WAIT_MS) {
+      // The caller didn't take the move (it was busy), so undo the drag.
+      Object.assign(live, { phase: 'return', since: now, returnFrom: live.progress });
+    }
+    if (live.phase === 'return') {
+      const t = Math.min((now - live.since) / (RETURN_MS * Math.max(Math.abs(live.returnFrom), 0.25)), 1);
+      live.progress = live.returnFrom * (1 - easeOut(t));
+      if (t >= 1) {
+        layer.rotation.set(0, 0, 0);
+        liveRef.current = null;
+        onLiveEnd();
+        return;
+      }
+    }
+    const def = MOVE_DEFS[live.move];
+    turnLayer(def.axis, def.angle * live.progress);
   });
 
-  const def = move ? MOVE_DEFS[move] : null;
+  const shownMove = move ?? liveMove;
+  const def = shownMove ? MOVE_DEFS[shownMove] : null;
   const turning = CUBIE_POSITIONS.filter((p) => def?.filter(p));
   const still = CUBIE_POSITIONS.filter((p) => !def?.filter(p));
 
@@ -348,6 +414,11 @@ export default function RubiksCube3D({
   const faceTurnRef = useRef(onFaceTurn);
   faceTurnRef.current = onFaceTurn;
   const wantsFaceTurns = !!onFaceTurn;
+  const moveRef = useRef(move);
+  moveRef.current = move;
+  const liveRef = useRef<LiveTurn | null>(null);
+  const [liveMove, setLiveMove] = useState<string | null>(null);
+  const endLive = useCallback(() => setLiveMove(null), []);
 
   // Orbit and face turns are plain pointer events on the wrapper, not
   // OrbitControls: both would claim the same pointer-down and the controls
@@ -355,10 +426,49 @@ export default function RubiksCube3D({
   useEffect(() => {
     const el = wrapRef.current;
     if (!el || (!interactive && !wantsFaceTurns)) return;
-    let drag: { x: number; y: number; grab: Grab | null } | null = null;
+    let drag: { x0: number; y0: number; x: number; y: number; grab: Grab | null; turn: FaceDrag | null } | null = null;
+
+    // Which layer a drag from the grabbed sticker turns, from how cube directions read on screen there.
+    const resolveDrag = (grab: Grab, dx: number, dy: number) => {
+      const camera = cameraRef.current;
+      const g = spinRef.current;
+      if (!camera || !g) return null;
+      const project = (dir: Vec3): [number, number] => {
+        const w = new THREE.Vector3(...dir).transformDirection(g.matrixWorld);
+        const p0 = grab.point.clone().project(camera);
+        const p1 = grab.point.clone().add(w).project(camera);
+        return [(p1.x - p0.x) * el.clientWidth / 2, (p0.y - p1.y) * el.clientHeight / 2];
+      };
+      return resolveFaceDrag(grab, dx, dy, project);
+    };
 
     const move = (e: PointerEvent) => {
-      if (!drag || drag.grab || !spinRef.current) return;
+      if (!drag) return;
+      if (drag.grab) {
+        const dx = e.clientX - drag.x0;
+        const dy = e.clientY - drag.y0;
+        if (!drag.turn) {
+          if (Math.hypot(dx, dy) < TURN_LOCK_PX) return;
+          const turn = resolveDrag(drag.grab, dx, dy);
+          // A middle slice has no move, and a turn still settling owns the layer group: orbit instead.
+          if (!turn || liveRef.current) {
+            drag.grab = null;
+            drag.x = e.clientX;
+            drag.y = e.clientY;
+            return;
+          }
+          drag.turn = turn;
+          liveRef.current = { move: turn.move, progress: 0, phase: 'drag', committed: null, since: 0, returnFrom: 0 };
+          setLiveMove(turn.move);
+        }
+        const live = liveRef.current;
+        if (live?.phase === 'drag') {
+          const along = dx * drag.turn.along[0] + dy * drag.turn.along[1];
+          live.progress = THREE.MathUtils.clamp(along / (drag.turn.pxPerCubie * CUBIES_PER_QUARTER), -1, 1);
+        }
+        return;
+      }
+      if (!spinRef.current) return;
       const g = spinRef.current;
       g.rotation.y += (e.clientX - drag.x) * ORBIT_RAD_PER_PX;
       g.rotation.x = THREE.MathUtils.clamp(g.rotation.x + (e.clientY - drag.y) * ORBIT_RAD_PER_PX, -ORBIT_TILT_MAX, ORBIT_TILT_MAX);
@@ -369,31 +479,27 @@ export default function RubiksCube3D({
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
-      if (!drag) return;
-      const { grab, x, y } = drag;
+      const turned = drag?.turn;
       drag = null;
-      const camera = cameraRef.current;
-      const g = spinRef.current;
-      if (!grab || !camera || !g || e.type === 'pointercancel') return;
-      const dx = e.clientX - x;
-      const dy = e.clientY - y;
-      if (Math.hypot(dx, dy) < FACE_TURN_MIN_PX) return;
-      // How a cube-space direction at the grabbed sticker reads on screen.
-      const project = (dir: Vec3): [number, number] => {
-        const w = new THREE.Vector3(...dir).transformDirection(g.matrixWorld);
-        const p0 = grab.point.clone().project(camera);
-        const p1 = grab.point.clone().add(w).project(camera);
-        return [(p1.x - p0.x) * el.clientWidth, (p0.y - p1.y) * el.clientHeight];
-      };
-      const turn = resolveFaceTurn(grab, dx, dy, project);
-      if (turn) faceTurnRef.current?.(turn);
+      const live = liveRef.current;
+      if (!turned || live?.phase !== 'drag') return;
+      live.since = performance.now();
+      if (e.type !== 'pointercancel' && Math.abs(live.progress) >= TURN_COMMIT) {
+        live.phase = 'commit';
+        live.committed = live.progress > 0 ? live.move : inverseMove(live.move);
+        faceTurnRef.current?.(live.committed);
+      } else {
+        live.phase = 'return';
+        live.returnFrom = live.progress;
+      }
     };
     const down = (e: PointerEvent) => {
       if (e.button !== 0 || drag) return;
-      const grab = wantsFaceTurns ? grabRef.current : null;
+      // While a move plays its layer is taken, so a press then orbits.
+      const grab = wantsFaceTurns && !moveRef.current ? grabRef.current : null;
       grabRef.current = null;
       if (!grab && !interactive) return;
-      drag = { x: e.clientX, y: e.clientY, grab };
+      drag = { x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, grab, turn: null };
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', up);
       window.addEventListener('pointercancel', up);
@@ -444,6 +550,9 @@ export default function RubiksCube3D({
           onStickerClick={onStickerClick}
           onStickerDown={wantsFaceTurns ? (g) => { grabRef.current = g; } : undefined}
           spinRef={spinRef}
+          liveRef={liveRef}
+          liveMove={liveMove}
+          onLiveEnd={endLive}
         />
       </Canvas>
     </div>

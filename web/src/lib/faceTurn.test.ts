@@ -84,8 +84,9 @@ describe('resolveFaceTurn', () => {
     expect(drag?.along[1]).toBeCloseTo(0.2 / Math.hypot(1, 0.2));
   });
 
-  it('inverts quarter turns', () => {
+  it('inverts quarter and half turns', () => {
     expect(inverseMove('R')).toBe("R'");
     expect(inverseMove("U'")).toBe('U');
+    expect(inverseMove('F2')).toBe('F2');
   });
 });

@@ -92,5 +92,6 @@ export function resolveFaceDrag(
   };
 }
 
-/** "R" -> "R'", "R'" -> "R". Quarter turns only. */
-export const inverseMove = (move: string) => (move.endsWith("'") ? move.slice(0, -1) : `${move}'`);
+/** "R" -> "R'", "R'" -> "R", "R2" -> "R2". */
+export const inverseMove = (move: string) =>
+  move.endsWith("'") ? move.slice(0, -1) : move.endsWith('2') ? move : `${move}'`;

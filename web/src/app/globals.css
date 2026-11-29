@@ -162,16 +162,24 @@ body {
   text-wrap: balance;
 }
 
-/* The notation the cube is executing: the page's second typographic voice. */
-.stage-notation {
-  font-size: clamp(1rem, 1.9vw, 1.6rem);
-  line-height: 1.5;
-  max-width: 60ch;
-  min-height: 2.5em;
-}
-/* Beside the cube rather than over it. */
+/* Portrait: headline at the top, readout and buttons at the bottom, the cube between. */
+.stage-intro { margin-top: 1.5rem; }
+@media (min-width: 640px) { .stage-intro { margin-top: 3.5rem; } }
+/* What the cube is doing, and the two ways on. */
+.stage-readout { max-width: 34rem; margin-top: auto; }
+/* Landscape: the cube has the right; headline, readout and buttons sit together,
+   centred down the left, rather than pinned to opposite ends with a gap between. */
 @media (min-aspect-ratio: 5/4) {
-  .stage-notation { max-width: calc(34vw - 1rem); }
+  .stage-intro { margin-top: auto; }
+  .stage-readout { max-width: calc(34vw - 1rem); margin-top: 2.5rem; margin-bottom: auto; }
+}
+/* Short phones (an SE is 667px tall): tighten the type and spacing so the
+   buttons stay on screen, and let the cube give up height first. */
+@media (max-aspect-ratio: 5/4) and (max-height: 720px) {
+  .stage-headline { font-size: 1.9rem; }
+  .stage-intro { margin-top: 0.75rem; }
+  .stage-canvas { min-height: 140px; }
+  .stage-readout dl > div { padding-block: 0.3rem; }
 }
 
 /* Respect the OS "reduce motion" setting for every CSS animation and transition. */

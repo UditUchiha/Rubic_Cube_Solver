@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import clsx from 'clsx';
 import RubiksCube3D from './RubiksCube3D';
 import ThemeToggle from './ThemeToggle';
 import { applyMove, createSolvedState, generateScramble, isSolved, type CubeState } from '@/lib/cubeState';
+import { inverseMove } from '@/lib/faceTurn';
 import { twoPhaseSolver } from '@/lib/twoPhaseSolver';
 import { useReducedMotion } from '@/lib/useReducedMotion';
 
@@ -13,83 +14,170 @@ import { useReducedMotion } from '@/lib/useReducedMotion';
 const SCRAMBLE_LENGTH = 20;
 const MOVE_MS = { scramble: 140, turn: 200, solution: 300 } as const;
 const FIRST_SCRAMBLE_DELAY_MS = 600;
-// Past this the readout keeps only the latest moves, so it never pushes the button off screen.
-const MAX_SHOWN = 36;
+// Past this a notation row keeps only the latest moves, so it never pushes the buttons off screen.
+const MAX_SHOWN = 24;
 
-/** The moves the readout shows: how the cube got here from solved, or the way back. */
-interface Line {
-  kind: 'scramble' | 'solution';
-  moves: string[];
+/** A move on its way onto the cube. `dir` -1 takes a move back off; `pop` also drops it from the scramble. */
+interface Anim {
+  move: string;
+  dir: 1 | -1;
+  pop?: boolean;
+}
+
+const ICON = { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, 'aria-hidden': true } as const;
+
+/** One line of notation, with the moves already on the cube dimmed and the next one marked. */
+function Notation({ moves, at, active }: { moves: string[]; at: number; active: boolean }) {
+  const from = Math.max(0, moves.length - MAX_SHOWN);
+  return (
+    <span className="flex flex-wrap gap-x-[0.55em] gap-y-0.5" aria-hidden>
+      {from > 0 && <span style={{ color: 'var(--muted)' }}>…</span>}
+      {moves.slice(from).map((m, i) => (
+        <span
+          key={from + i}
+          className={clsx(
+            'inline-block min-w-[2ch] px-[0.1em] rounded-[2px] transition-colors',
+            active && from + i < at && 'opacity-45',
+            active && from + i === at && 'key-down'
+          )}
+        >
+          {m}
+        </span>
+      ))}
+    </span>
+  );
 }
 
 /**
- * The landing page: one full-bleed cube you can turn, and one button that
- * solves it in place with the in-browser two-phase solver.
+ * The landing page: one full-bleed cube you can turn, a readout of what it is
+ * doing, and two ways on: solve the cube on screen in place, or go and enter
+ * your own.
  */
 export default function CubeStage() {
   const reduced = useReducedMotion();
   const [cube, setCube] = useState<CubeState>(createSolvedState);
-  const [line, setLine] = useState<Line>({ kind: 'scramble', moves: [] });
-  // How many of `line.moves` are already applied to `cube`.
+  // The moves from solved to where the solution starts (or to the cube now, if there is no solution).
+  const [scramble, setScramble] = useState<string[]>([]);
+  const [solution, setSolution] = useState<string[] | null>(null);
+  // How many moves of the playing line (the solution if there is one) are on the cube.
   const [cursor, setCursor] = useState(0);
-  const [animating, setAnimating] = useState(false);
+  const [anim, setAnim] = useState<Anim | null>(null);
+  const [playing, setPlaying] = useState(true);
   const [moveMs, setMoveMs] = useState<number>(MOVE_MS.scramble);
   const [thinking, setThinking] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [touched, setTouched] = useState(false);
+  // Once a sticker drag has worked, the hint has done its job.
+  const [turned, setTurned] = useState(false);
 
-  const pending = cursor < line.moves.length;
-  const busy = pending || thinking;
+  const line = solution ?? scramble;
+  const pending = cursor < line.length;
+  const busy = (playing && pending) || thinking || anim !== null;
   const solved = isSolved(cube);
+  const canUndo = !solution && cursor > 0 && !busy;
+  // The moves from solved to the cube as it is now.
+  const history = solution ? [...scramble, ...solution.slice(0, cursor)] : scramble.slice(0, cursor);
 
-  function play(kind: Line['kind'], moves: string[], ms: number) {
-    setLine({ kind, moves });
+  function play(moves: string[], ms: number, asSolution: boolean) {
+    if (asSolution) setSolution(moves);
+    else { setScramble(moves); setSolution(null); }
     setCursor(0);
     setMoveMs(ms);
+    setPlaying(true);
   }
 
   // Start the table build now so it is done by the time anyone presses Solve,
   // and scramble on arrival: the page's one unprompted motion.
   useEffect(() => {
     twoPhaseSolver.warmUp();
-    const t = setTimeout(
-      () => play('scramble', generateScramble(SCRAMBLE_LENGTH).moves, MOVE_MS.scramble),
-      FIRST_SCRAMBLE_DELAY_MS
-    );
+    const t = setTimeout(() => play(generateScramble(SCRAMBLE_LENGTH).moves, MOVE_MS.scramble, false), FIRST_SCRAMBLE_DELAY_MS);
     return () => clearTimeout(t);
   }, []);
 
-  // Feed queued moves to the cube one at a time. `move` drops to null between
+  // Put `next` on the cube: animated, or at once when the OS asks for less motion.
+  const run = useCallback((next: Anim) => {
+    if (!reduced) { setAnim(next); return; }
+    setCube((c) => applyMove(c, next.move));
+    setCursor((i) => i + next.dir);
+    if (next.pop) setScramble((s) => s.slice(0, -1));
+  }, [reduced]);
+
+  // Feed queued moves to the cube one at a time. `anim` drops to null between
   // turns so two identical moves in a row still each animate.
   useEffect(() => {
-    if (!pending || animating) return;
+    if (!playing || !pending || anim) return;
     if (reduced) {
-      setCube((c) => line.moves.slice(cursor).reduce(applyMove, c));
-      setCursor(line.moves.length);
+      setCube((c) => line.slice(cursor).reduce(applyMove, c));
+      setCursor(line.length);
       return;
     }
-    const t = setTimeout(() => setAnimating(true), 30);
+    const t = setTimeout(() => setAnim({ move: line[cursor], dir: 1 }), 30);
     return () => clearTimeout(t);
-  }, [pending, animating, reduced, line, cursor]);
+  }, [playing, pending, anim, reduced, line, cursor]);
 
   function onMoveComplete() {
-    const m = line.moves[cursor];
-    setCube((c) => applyMove(c, m));
-    setCursor((i) => i + 1);
-    setAnimating(false);
+    if (!anim) return;
+    setCube((c) => applyMove(c, anim.move));
+    setCursor((i) => i + anim.dir);
+    if (anim.pop) setScramble((s) => s.slice(0, -1));
+    setAnim(null);
   }
+
+  const stepBack = useCallback(() => {
+    if (anim || thinking || cursor === 0) return;
+    setPlaying(false);
+    setMoveMs(MOVE_MS.turn);
+    run({ move: inverseMove(line[cursor - 1]), dir: -1 });
+  }, [anim, thinking, cursor, line, run]);
+
+  const stepForward = useCallback(() => {
+    if (anim || thinking || !pending) return;
+    setPlaying(false);
+    setMoveMs(MOVE_MS.turn);
+    run({ move: line[cursor], dir: 1 });
+  }, [anim, thinking, pending, line, cursor, run]);
+
+  const undo = useCallback(() => {
+    if (!canUndo) return;
+    setMoveMs(MOVE_MS.turn);
+    run({ move: inverseMove(scramble[cursor - 1]), dir: -1, pop: true });
+  }, [canUndo, scramble, cursor, run]);
+
+  // Arrow keys step through a solution, Space plays or pauses it, Ctrl+Z takes back a turn.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { undo(); e.preventDefault(); return; }
+      if (!solution || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === ' ' && target?.closest('button, a')) return;
+      if (e.key === 'ArrowLeft') stepBack();
+      else if (e.key === 'ArrowRight') stepForward();
+      else if (e.key === ' ') { if (pending) setPlaying((p) => !p); }
+      else return;
+      e.preventDefault();
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [solution, pending, undo, stepBack, stepForward]);
 
   function onFaceTurn(move: string) {
     if (busy) return;
+    setTurned(true);
     setNote(null);
     setMoveMs(MOVE_MS.turn);
-    if (line.kind === 'scramble') {
-      setLine((l) => ({ ...l, moves: [...l.moves, move] }));
-    } else {
-      // The cube was just solved, so a turn starts a new scramble from solved.
-      setLine({ kind: 'scramble', moves: [move] });
-      setCursor(0);
+    if (!solution) {
+      setScramble((s) => [...s, move]);
+      setPlaying(true);
+      return;
     }
+    // Turning mid-solution: the readout should still say how the cube got here.
+    // From solved, the history cancels out, so a turn starts a fresh scramble.
+    const before = solved ? [] : history;
+    setScramble([...before, move]);
+    setSolution(null);
+    setCursor(before.length);
+    setPlaying(true);
   }
 
   async function solve() {
@@ -98,7 +186,9 @@ export default function CubeStage() {
     setNote(twoPhaseSolver.getStatus() === 'ready' ? 'Solving' : 'Building the solver tables, about two seconds');
     try {
       const { moves, solveMs } = await twoPhaseSolver.solve(cube);
-      play('solution', moves, MOVE_MS.solution);
+      // The scramble row keeps how the cube got here, even from a paused solution.
+      setScramble(history);
+      play(moves, MOVE_MS.solution, true);
       setNote(`${moves.length} moves, found in ${Math.round(solveMs)} ms`);
     } catch (e) {
       setNote(e instanceof Error ? `${e.message}. Reload the page to try again.` : 'The solver stopped. Reload the page to try again.');
@@ -107,18 +197,21 @@ export default function CubeStage() {
     }
   }
 
-  function scramble() {
+  function scrambleAgain() {
     if (busy) return;
     setNote(null);
-    play('scramble', generateScramble(SCRAMBLE_LENGTH).moves, MOVE_MS.scramble);
+    play(generateScramble(SCRAMBLE_LENGTH).moves, MOVE_MS.scramble, false);
   }
 
   const offerScramble = solved && !pending;
-  const from = Math.max(0, line.moves.length - MAX_SHOWN);
+  const pad = (i: number) => String(i).padStart(2, '0');
+  const phase = solution
+    ? (pending ? (playing ? 'solving' : 'paused') : 'solved')
+    : pending ? 'scrambling' : solved ? 'solved' : 'scrambled';
 
   return (
-    <main className="relative h-[100svh] min-h-[580px] overflow-hidden" onPointerDown={() => setTouched(true)}>
-      {/* Text never catches drags; only the cube, links and the button take the pointer. */}
+    <main className="relative h-[100svh] min-h-[560px] overflow-hidden" onPointerDown={() => setTouched(true)}>
+      {/* Text never catches drags; only the cube, links and buttons take the pointer. */}
       <div className="pointer-events-none absolute inset-0 flex flex-col px-4 py-4 sm:px-8 sm:py-6 lg:px-12">
         {/* Above the canvas, which in landscape spans the full height behind the nav. */}
         <header className="relative z-10 flex items-center gap-4">
@@ -127,12 +220,9 @@ export default function CubeStage() {
             <span className="mono font-bold text-base sm:text-lg text-fg">Kubrick</span>
           </Link>
           <nav className="ml-auto flex items-center gap-4 sm:gap-7 mono text-sm">
-            <Link href="/solve" className="pointer-events-auto text-fg underline-offset-4 hover:underline">
-              Solve your own cube
-            </Link>
             <a
               href="https://github.com/UditUchiha/Rubic_Cube_Solver"
-              className="pointer-events-auto hidden sm:inline underline-offset-4 hover:underline hover:text-fg"
+              className="pointer-events-auto underline-offset-4 hover:underline hover:text-fg"
               style={{ color: 'var(--muted)' }}
             >
               Source
@@ -141,14 +231,21 @@ export default function CubeStage() {
           </nav>
         </header>
 
-        <div className="mt-8 sm:mt-14">
+        <div className="stage-intro">
           <h1 className="stage-headline mono font-bold text-fg">Turn it. Kubrick will turn it back.</h1>
-          <p className="mt-4 max-w-[34ch] text-sm sm:text-base leading-relaxed" style={{ color: 'var(--muted)' }}>
+          <p
+            className={clsx('mt-3 sm:mt-4 max-w-[34ch] text-sm sm:text-base leading-relaxed transition-opacity duration-500', turned && 'opacity-0')}
+            style={{ color: 'var(--muted)' }}
+          >
             Drag a sticker to turn its face. Drag anywhere else to spin the cube.
           </p>
         </div>
 
-        <div className="stage-canvas pointer-events-auto">
+        <div
+          className="stage-canvas pointer-events-auto"
+          // A mouse heading for the cube means someone is about to aim at a sticker: stop the spin.
+          onPointerEnter={(e) => { if (e.pointerType === 'mouse') setTouched(true); }}
+        >
           <RubiksCube3D
             fill
             interactive
@@ -156,51 +253,79 @@ export default function CubeStage() {
             autoRotate={!reduced && !touched}
             autoRotateSpeed={9}
             state={cube}
-            move={animating ? line.moves[cursor] : null}
+            move={anim?.move ?? null}
             animDuration={moveMs}
             onMoveComplete={onMoveComplete}
             onFaceTurn={onFaceTurn}
           />
         </div>
 
-        <div className="relative z-10 mt-auto">
-          <div className="stage-notation mono" aria-label={line.moves.length ? `${line.kind}: ${line.moves.join(' ')}` : undefined}>
-            {line.moves.length > 0 && (
-              <>
-                <p className="text-xs sm:text-sm mb-2" style={{ color: 'var(--muted)' }}>{line.kind}</p>
-                <p className="flex flex-wrap gap-x-[0.55em] gap-y-1 text-fg" aria-hidden>
-                  {from > 0 && <span style={{ color: 'var(--muted)' }}>…</span>}
-                  {line.moves.slice(from).map((m, i) => {
-                    const at = from + i;
-                    return (
-                      <span
-                        key={at}
-                        className={clsx(
-                          'inline-block min-w-[2ch] px-[0.1em] rounded-[2px] transition-colors',
-                          at < cursor && 'opacity-50',
-                          at === cursor && pending && 'key-down'
-                        )}
+        <div className="relative z-10 stage-readout">
+          <dl className="mono text-xs sm:text-sm leading-relaxed">
+            <div className="rule-b py-2 grid grid-cols-[8ch_1fr] gap-3">
+              <dt style={{ color: 'var(--muted)' }}>scramble</dt>
+              <dd className="text-fg" aria-label={scramble.join(' ') || 'none'}>
+                {solution
+                  ? <span style={{ color: 'var(--muted)' }}>{scramble.length} moves</span>
+                  : scramble.length > 0 ? <Notation moves={scramble} at={cursor} active={pending} /> : <span style={{ color: 'var(--muted)' }}>—</span>}
+              </dd>
+            </div>
+            <div className="rule-b py-2 grid grid-cols-[8ch_1fr] gap-3">
+              <dt style={{ color: 'var(--muted)' }}>solution</dt>
+              <dd className="text-fg" aria-label={solution?.join(' ') || 'none yet'}>
+                {solution
+                  ? (solution.length ? <Notation moves={solution} at={cursor} active /> : 'already solved')
+                  : <span style={{ color: 'var(--muted)' }}>—</span>}
+              </dd>
+            </div>
+            <div className="py-2 grid grid-cols-[8ch_1fr] gap-3 items-center">
+              <dt style={{ color: 'var(--muted)' }}>step</dt>
+              <dd className="flex items-center gap-4 min-h-8">
+                <span className="text-fg tabular-nums">{pad(cursor)} / {pad(line.length)}</span>
+                <span role="status" style={{ color: 'var(--muted)' }}>{phase}</span>
+                <span className="ml-auto flex gap-1 pointer-events-auto">
+                  {solution && solution.length > 0 && (
+                    <>
+                      <button type="button" onClick={stepBack} disabled={busy || cursor === 0} aria-label="Previous move" className="key w-8 h-8 inline-flex items-center justify-center">
+                        <svg {...ICON}><path d="M15 6l-6 6 6 6" /></svg>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPlaying((p) => !p)}
+                        disabled={!pending || thinking}
+                        className="key px-3 h-8 text-xs"
                       >
-                        {m}
-                      </span>
-                    );
-                  })}
-                </p>
-              </>
-            )}
-          </div>
+                        {playing && pending ? 'Pause' : 'Play'}
+                      </button>
+                      <button type="button" onClick={stepForward} disabled={busy || !pending} aria-label="Next move" className="key w-8 h-8 inline-flex items-center justify-center">
+                        <svg {...ICON}><path d="M9 6l6 6-6 6" /></svg>
+                      </button>
+                    </>
+                  )}
+                  {!solution && (
+                    <button type="button" onClick={undo} disabled={!canUndo} title="Undo the last turn (Ctrl+Z)" className="key px-3 h-8 text-xs">
+                      Undo
+                    </button>
+                  )}
+                </span>
+              </dd>
+            </div>
+          </dl>
 
-          <div className="mt-5 sm:mt-6 flex flex-wrap items-center gap-x-6 gap-y-3">
+          <div className="mt-3 sm:mt-5 flex flex-wrap items-center gap-x-3 gap-y-3">
+            <Link href="/solve" className="pointer-events-auto key key-primary px-5 sm:px-6 py-3 sm:py-3.5 text-sm sm:text-base">
+              Solve my cube
+            </Link>
             <button
               type="button"
-              onClick={offerScramble ? scramble : solve}
+              onClick={offerScramble ? scrambleAgain : solve}
               disabled={busy}
               aria-busy={thinking}
-              className="pointer-events-auto key key-primary min-w-[10ch] px-8 py-3.5 text-base"
+              className="pointer-events-auto key px-5 sm:px-6 py-3 sm:py-3.5 text-sm sm:text-base"
             >
-              {offerScramble ? 'Scramble' : 'Solve'}
+              {offerScramble ? 'Scramble' : 'Solve this one'}
             </button>
-            <p aria-live="polite" className="mono text-sm" style={{ color: 'var(--muted)' }}>{note}</p>
+            <p aria-live="polite" className="mono text-xs sm:text-sm basis-full sm:basis-auto" style={{ color: 'var(--muted)' }}>{note}</p>
           </div>
         </div>
       </div>

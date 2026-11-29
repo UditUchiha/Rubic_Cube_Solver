@@ -14,6 +14,7 @@ import { solveBeginner, Stage } from '@/lib/beginnerSolver';
 import RubiksCube3D from '@/components/RubiksCube3D';
 import type { SolverStatus } from '@/lib/browserSolver';
 import { PUZZLES, getPuzzle } from '@/lib/puzzles';
+import { useReducedMotion } from '@/lib/useReducedMotion';
 
 type SolveStatus = 'idle' | 'loading' | 'solved' | 'error';
 type InputTab = 'manual' | 'notation' | 'camera' | 'upload';
@@ -131,6 +132,8 @@ export default function SolvePage({ puzzleId }: { puzzleId: string }) {
   // A layer being turned by dragging a sticker on the 3D preview; applied to
   // the state once the animation finishes.
   const [turning, setTurning] = useState<string | null>(null);
+  const resultRef = useRef<HTMLElement>(null);
+  const reduced = useReducedMotion();
 
   const n = puzzle.layers;
   const shownResult = results[shown];
@@ -166,6 +169,16 @@ export default function SolvePage({ puzzleId }: { puzzleId: string }) {
     const { valid, errors } = puzzle.validate(state);
     if (!valid) setValidationErrors(errors);
   }, [puzzle]);
+
+  // In one column the result lands below the Solve button, off screen: bring it up.
+  // Side by side (desktop) it is already in view and nothing moves.
+  useEffect(() => {
+    const el = resultRef.current;
+    if (solveStatus !== 'solved' || !el) return;
+    if (el.getBoundingClientRect().top > window.innerHeight * 0.5) {
+      el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+    }
+  }, [solveStatus, reduced]);
 
   // Only wake the optimal backend if the user actually wants it - on a free
   // tier it sleeps after 15 minutes and takes about a minute to come back.
@@ -456,63 +469,75 @@ export default function SolvePage({ puzzleId }: { puzzleId: string }) {
 
           {inputTab === 'manual' && (
             <div className="rule-t px-4 py-4 sm:px-5 flex flex-col gap-3">
-              <Row label="scramble">
-                <label htmlFor="shuffle-depth" className="sr-only">Scramble depth</label>
-                <input
-                  id="shuffle-depth"
-                  type="number"
-                  min={1}
-                  max={MAX_SHUFFLE_DEPTH}
-                  value={shuffleDepth}
-                  onChange={(e) =>
-                    setShuffleDepth(Math.max(1, Math.min(MAX_SHUFFLE_DEPTH, Number(e.target.value) || 1)))
-                  }
-                  disabled={busy}
-                  className="key w-14 py-1.5 text-center text-sm
-                    [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                />
-                <span className="mono text-xs" style={{ color: 'var(--muted)' }}>moves</span>
-                <button
-                  onClick={handleShuffle}
-                  disabled={busy}
-                  title={shuffleDepth >= SLOW_SHUFFLE_DEPTH ? `Depth ${shuffleDepth} can take 10-30 s in Optimal mode` : `Scramble ${shuffleDepth} moves`}
-                  className="key px-3 py-1.5 text-xs sm:text-sm"
-                >
-                  Scramble
-                </button>
-              </Row>
-
-              {!puzzle.optimalBackend && (
-                <p className="text-xs" style={{ color: 'var(--muted)' }}>{puzzle.solverBlurb}</p>
-              )}
-
-              {puzzle.optimalBackend && (
-                <>
-                  <Row label="solver">
-                    <SegmentedControl
-                      label="Solver"
-                      value={mode}
-                      onChange={setMode}
+              {/* Paint then Solve is the common path; the defaults suit it, so the knobs wait here. */}
+              <details className="group">
+                <summary className="cursor-pointer select-none flex flex-wrap items-center gap-x-4 gap-y-1 mono text-xs">
+                  <span className="w-[8ch]" style={{ color: 'var(--muted)' }}>options</span>
+                  <span className="text-fg">
+                    {puzzle.optimalBackend ? `${SOLVERS[mode].label.toLowerCase()} solver` : puzzle.name}
+                  </span>
+                  <span style={{ color: 'var(--muted)' }}>
+                    <span className="group-open:hidden">scramble, solver, how they work</span>
+                    <span className="hidden group-open:inline">hide</span>
+                  </span>
+                </summary>
+                <div className="mt-3 flex flex-col gap-3">
+                  <Row label="scramble">
+                    <label htmlFor="shuffle-depth" className="sr-only">Scramble depth</label>
+                    <input
+                      id="shuffle-depth"
+                      type="number"
+                      min={1}
+                      max={MAX_SHUFFLE_DEPTH}
+                      value={shuffleDepth}
+                      onChange={(e) =>
+                        setShuffleDepth(Math.max(1, Math.min(MAX_SHUFFLE_DEPTH, Number(e.target.value) || 1)))
+                      }
                       disabled={busy}
-                      options={(['fast', 'fast-cpp', 'optimal', 'beginner'] as SolveMode[]).map((m) => ({ value: m, label: SOLVERS[m].label.toLowerCase() }))}
+                      className="key w-14 py-1.5 text-center text-sm
+                        [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                     />
+                    <span className="mono text-xs" style={{ color: 'var(--muted)' }}>moves</span>
+                    <button
+                      onClick={handleShuffle}
+                      disabled={busy}
+                      title={shuffleDepth >= SLOW_SHUFFLE_DEPTH ? `Depth ${shuffleDepth} can take 10-30 s in Optimal mode` : `Scramble ${shuffleDepth} moves`}
+                      className="key px-3 py-1.5 text-xs sm:text-sm"
+                    >
+                      Scramble
+                    </button>
                   </Row>
-                  <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
-                    {mode === 'fast' && solverStatus === 'unavailable' ? (
-                      <span className="text-amber-700 dark:text-amber-400">
-                        Your browser cannot run the in-page solver. Switch to Fast or Optimal.
-                      </span>
-                    ) : mode === 'fast' && solverStatus !== 'ready' ? (
-                      <>Preparing the in-browser solver…</>
-                    ) : (
-                      <>
+
+                  {!puzzle.optimalBackend && (
+                    <p className="text-xs" style={{ color: 'var(--muted)' }}>{puzzle.solverBlurb}</p>
+                  )}
+
+                  {puzzle.optimalBackend && (
+                    <>
+                      <Row label="solver">
+                        <SegmentedControl
+                          label="Solver"
+                          value={mode}
+                          onChange={setMode}
+                          disabled={busy}
+                          options={(['fast', 'fast-cpp', 'optimal', 'beginner'] as SolveMode[]).map((m) => ({ value: m, label: SOLVERS[m].label.toLowerCase() }))}
+                        />
+                      </Row>
+                      <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
                         {SOLVERS[mode].blurb}
                         {mode === 'optimal' && ` Past ${SLOW_SHUFFLE_DEPTH} scramble moves it may time out.`}
-                      </>
-                    )}
-                  </p>
-                  <SolverGuide />
-                </>
+                      </p>
+                      <SolverGuide />
+                    </>
+                  )}
+                </div>
+              </details>
+
+              {/* Outside the options, so a dead solver is never hidden behind a closed disclosure. */}
+              {puzzle.optimalBackend && mode === 'fast' && solverStatus === 'unavailable' && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  Your browser cannot run the in-page solver. Pick Fast or Optimal under options.
+                </p>
               )}
 
               <button
@@ -552,7 +577,7 @@ export default function SolvePage({ puzzleId }: { puzzleId: string }) {
         </section>
 
         {/* ── Cube and readouts ───────────────────────────────────────────── */}
-        <section className="bezel flex flex-col min-w-0" aria-label="Cube and solution">
+        <section ref={resultRef} className="bezel flex flex-col min-w-0 scroll-mt-16" aria-label="Cube and solution">
           {solveStatus === 'solved' ? (
             <>
               <div className="rule-b px-4 py-3 sm:px-5 mono text-xs flex flex-wrap items-center gap-x-4 gap-y-2">

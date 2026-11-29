@@ -177,6 +177,7 @@ export default function ManualColorPicker({ state, onChange, activeColor, onActi
 
       {/* ── Hint ──────────────────────────────────────────────────────────── */}
       <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
+        {n === 3 && 'Hold your cube with white on top and red facing you. '}
         Pick a colour, then click any sticker to paint it.{n === 3 && ' Centres are fixed.'}
       </p>
     </div>

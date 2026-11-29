@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useRef, useEffect, useState, useMemo, useCallback } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { CubeState, COLOR_HEX, createSolvedState, cubeSize } from '@/lib/cubeState';
 import { inverseMove, resolveFaceDrag, FaceDrag, Vec3 } from '@/lib/faceTurn';
@@ -122,13 +122,21 @@ function useCubeResources() {
         })
     );
 
+    // The sticker under a mouse that can grab it: the same colour, lit from within.
+    const hoverMaterials = stickerMaterials.map((m) => {
+      const lit = m.clone();
+      lit.emissive.copy(m.color);
+      lit.emissiveIntensity = 0.5;
+      return lit;
+    });
+
     const cubieMaterial = new THREE.MeshStandardMaterial({
       color: '#0b0b10',
       roughness: 0.75,
       metalness: 0.05,
     });
 
-    return { stickerGeometry, cubieGeometry, stickerMaterials, cubieMaterial };
+    return { stickerGeometry, cubieGeometry, stickerMaterials, hoverMaterials, cubieMaterial };
   }, []);
 
   // Three.js resources are not garbage collected; release them with the cube.
@@ -137,6 +145,7 @@ function useCubeResources() {
       resources.stickerGeometry.dispose();
       resources.cubieGeometry.dispose();
       resources.stickerMaterials.forEach((m) => m.dispose());
+      resources.hoverMaterials.forEach((m) => m.dispose());
       resources.cubieMaterial.dispose();
     };
   }, [resources]);
@@ -209,11 +218,14 @@ const STICKER_FACES: {
 ];
 
 function Cubie({
-  x, y, z, n, state, res, onStickerClick, onStickerDown,
+  x, y, z, n, state, res, onStickerClick, onStickerDown, hovered, onStickerHover,
 }: {
   x: number; y: number; z: number; n: number; state: CubeState; res: Resources;
   onStickerClick?: (index: number) => void;
   onStickerDown?: (grab: Grab) => void;
+  /** Key of the sticker under the mouse, `${x},${y},${z},${face}`. */
+  hovered: string | null;
+  onStickerHover?: (key: string | null) => void;
 }) {
   const pos = { x, y, z };
   const h = (n - 1) / 2;
@@ -228,12 +240,17 @@ function Cubie({
         onClick={onStickerClick && ((e) => e.stopPropagation())}
         onPointerDown={onStickerDown && ((e) => e.stopPropagation())}
       />
-      {STICKER_FACES.map((sf) =>
-        sf.visible(pos, h) ? (
+      {STICKER_FACES.map((sf) => {
+        if (!sf.visible(pos, h)) return null;
+        const key = `${x},${y},${z},${sf.key}`;
+        // A 3x3 centre sits on two middle slices, so dragging it orbits: no cue.
+        const turnable = FACE_NORMALS[sf.key].some((c, i) => c === 0 && [x, y, z][i] !== 0);
+        const colour = state[sf.face * n * n + sf.cell(pos, h, n)];
+        return (
           <mesh
             key={sf.key}
             geometry={res.stickerGeometry}
-            material={res.stickerMaterials[state[sf.face * n * n + sf.cell(pos, h, n)]]}
+            material={(hovered === key ? res.hoverMaterials : res.stickerMaterials)[colour]}
             position={sf.position}
             rotation={sf.rotation}
             onClick={onStickerClick && ((e) => {
@@ -244,9 +261,14 @@ function Cubie({
               e.stopPropagation();
               onStickerDown({ normal: FACE_NORMALS[sf.key], pos: [x, y, z], point: e.point.clone() });
             })}
+            onPointerOver={onStickerHover && turnable ? (e) => {
+              e.stopPropagation();
+              if (e.pointerType === 'mouse') onStickerHover(key);
+            } : undefined}
+            onPointerOut={onStickerHover ? () => onStickerHover(null) : undefined}
           />
-        ) : null
-      )}
+        );
+      })}
     </group>
   );
 }
@@ -293,7 +315,7 @@ const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
 
 function CubeContent({
   state, move, animDuration, onMoveComplete, autoRotate, autoRotateSpeed, onStickerClick, onStickerDown, spinRef,
-  liveRef, liveMove, onLiveEnd,
+  liveRef, liveMove, onLiveEnd, grabCursor,
 }: {
   state: CubeState;
   move: string | null;
@@ -309,6 +331,8 @@ function CubeContent({
   /** The live turn's move, as state: it decides which cubies sit in the turning layer. */
   liveMove: string | null;
   onLiveEnd: () => void;
+  /** Show a grab hand over turnable stickers (off when a click paints instead). */
+  grabCursor: boolean;
 }) {
   const layerRef = useRef<THREE.Group>(null);
   const [animStart, setAnimStart] = useState<number | null>(null);
@@ -317,6 +341,13 @@ function CubeContent({
   const res = useCubeResources();
   const n = cubeSize(state);
   const positions = useMemo(() => cubiePositions(n), [n]);
+  const [hovered, setHovered] = useState<string | null>(null);
+  const canvas = useThree((s) => s.gl.domElement);
+  // Over a sticker that turns, a grab hand; elsewhere the wrapper's cursor.
+  useEffect(() => {
+    if (!grabCursor) return;
+    canvas.style.cursor = hovered ? 'grab' : '';
+  }, [hovered, grabCursor, canvas]);
 
   useEffect(() => {
     if (move && MOVE_DEFS[move]) {
@@ -390,7 +421,8 @@ function CubeContent({
   const still = positions.filter((p) => !inLayer(p));
 
   const render = (p: Pos) => (
-    <Cubie key={`${p.x},${p.y},${p.z}`} x={p.x} y={p.y} z={p.z} n={n} state={state} res={res} onStickerClick={onStickerClick} onStickerDown={onStickerDown} />
+    <Cubie key={`${p.x},${p.y},${p.z}`} x={p.x} y={p.y} z={p.z} n={n} state={state} res={res} onStickerClick={onStickerClick} onStickerDown={onStickerDown}
+      hovered={hovered} onStickerHover={onStickerDown && setHovered} />
   );
 
   return (
@@ -535,7 +567,7 @@ export default function RubiksCube3D({
       ref={wrapRef}
       style={{
         ...wrapperStyle,
-        cursor: onStickerClick ? 'pointer' : interactive ? 'grab' : 'default',
+        cursor: onStickerClick ? 'pointer' : wantsFaceTurns ? 'move' : interactive ? 'grab' : 'default',
         // Face turns need vertical drags too; otherwise leave vertical swipes to page scroll.
         touchAction: wantsFaceTurns ? 'none' : 'pan-y',
       }}
@@ -569,6 +601,7 @@ export default function RubiksCube3D({
           liveRef={liveRef}
           liveMove={liveMove}
           onLiveEnd={endLive}
+          grabCursor={wantsFaceTurns && !onStickerClick}
         />
       </Canvas>
     </div>
